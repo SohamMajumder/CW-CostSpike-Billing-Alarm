@@ -1,0 +1,245 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  CUR Cost Spike Alerting - Automated AWS cost spike detection using Athena,
+  CloudWatch custom metrics, and billing alarms.
+
+Parameters:
+  AthenaDatabase:
+    Type: String
+    Description: Name of the Athena database containing CUR data.
+    MinLength: 1
+    MaxLength: 256
+
+  AthenaTable:
+    Type: String
+    Description: Name of the Athena table containing CUR data.
+    MinLength: 1
+    MaxLength: 256
+
+  S3QueryResultsLocation:
+    Type: String
+    Description: S3 location for Athena query results (must start with s3://).
+    AllowedPattern: '^s3://.*'
+    MaxLength: 256
+    ConstraintDescription: Must begin with s3://
+
+  CurDataS3Bucket:
+    Type: String
+    Description: S3 bucket name containing the CUR data (without s3:// prefix).
+    MinLength: 1
+    MaxLength: 256
+
+  CostThreshold:
+    Type: Number
+    Default: 500
+    MinValue: 0
+    Description: Threshold (USD) for the month-to-date cost alarm.
+
+  ScheduleExpression:
+    Type: String
+    Default: 'rate(1 hour)'
+    Description: EventBridge schedule expression (rate or cron).
+
+  AlarmEvaluationPeriod:
+    Type: Number
+    Default: 3600
+    MinValue: 60
+    Description: Evaluation period in seconds for CloudWatch alarm (minimum 60).
+
+  MetricNamespace:
+    Type: String
+    Default: 'CUR/CostMetrics'
+    MinLength: 1
+    Description: CloudWatch metric namespace for cost metrics.
+
+  LambdaTimeout:
+    Type: Number
+    Default: 300
+    MinValue: 60
+    MaxValue: 900
+    Description: Lambda function timeout in seconds (60-900).
+
+  LambdaMemorySize:
+    Type: Number
+    Default: 256
+    MinValue: 128
+    MaxValue: 1024
+    Description: Lambda function memory size in MB (128-1024).
+
+  LambdaCodeS3Bucket:
+    Type: String
+    Description: S3 bucket containing the Lambda deployment package.
+    MinLength: 1
+
+  LambdaCodeS3Key:
+    Type: String
+    Description: S3 key for the Lambda deployment package zip file.
+    MinLength: 1
+
+  SnsTopicArn:
+    Type: String
+    Description: ARN of the SNS topic for alarm notifications.
+    AllowedPattern: '^arn:aws:sns:[a-z0-9-]+:\d{12}:.+'
+    ConstraintDescription: Must be a valid SNS topic ARN.
+
+Resources:
+  CostCalculatorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CostCalculatorPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: AthenaAccess
+                Effect: Allow
+                Action:
+                  - athena:StartQueryExecution
+                  - athena:GetQueryExecution
+                  - athena:GetQueryResults
+                Resource: '*'
+              - Sid: S3QueryResultsAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:GetBucketLocation
+                Resource:
+                  - !Sub
+                    - 'arn:aws:s3:::${BucketName}'
+                    - BucketName: !Select
+                        - 0
+                        - !Split
+                          - '/'
+                          - !Select
+                            - 1
+                            - !Split
+                              - '://'
+                              - !Ref S3QueryResultsLocation
+                  - !Sub
+                    - 'arn:aws:s3:::${BucketName}/*'
+                    - BucketName: !Select
+                        - 0
+                        - !Split
+                          - '/'
+                          - !Select
+                            - 1
+                            - !Split
+                              - '://'
+                              - !Ref S3QueryResultsLocation
+              - Sid: S3CurDataReadAccess
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !Sub 'arn:aws:s3:::${CurDataS3Bucket}'
+                  - !Sub 'arn:aws:s3:::${CurDataS3Bucket}/*'
+              - Sid: CloudWatchMetricsAccess
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricData
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: !Ref MetricNamespace
+              - Sid: CloudWatchLogsAccess
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/*'
+              - Sid: GlueCatalogAccess
+                Effect: Allow
+                Action:
+                  - glue:GetTable
+                  - glue:GetDatabase
+                  - glue:GetPartitions
+                Resource:
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:database/${AthenaDatabase}'
+                  - !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:table/${AthenaDatabase}/${AthenaTable}'
+
+  CostCalculatorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-CostCalculator'
+      Runtime: python3.12
+      Handler: handler.handler
+      Role: !GetAtt CostCalculatorRole.Arn
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      Environment:
+        Variables:
+          ATHENA_DATABASE: !Ref AthenaDatabase
+          ATHENA_TABLE: !Ref AthenaTable
+          S3_QUERY_RESULTS_LOCATION: !Ref S3QueryResultsLocation
+          METRIC_NAMESPACE: !Ref MetricNamespace
+      Code:
+        S3Bucket: !Ref LambdaCodeS3Bucket
+        S3Key: !Ref LambdaCodeS3Key
+
+  ScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Triggers the CUR Cost Calculator Lambda on a schedule.
+      ScheduleExpression: !Ref ScheduleExpression
+      State: ENABLED
+      Targets:
+        - Id: CostCalculatorTarget
+          Arn: !GetAtt CostCalculatorFunction.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 2
+
+  LambdaInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CostCalculatorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduleRule.Arn
+
+  MtdCostAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub '${AWS::StackName}-MtdCostAlarm'
+      AlarmDescription: Alarm when month-to-date unblended gross cost exceeds threshold.
+      Namespace: !Ref MetricNamespace
+      MetricName: mtd_spend_unblended_gross
+      Statistic: Maximum
+      Period: !Ref AlarmEvaluationPeriod
+      EvaluationPeriods: 1
+      Threshold: !Ref CostThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions:
+        - !Ref SnsTopicArn
+      Dimensions:
+        - Name: AccountId
+          Value: !Ref 'AWS::AccountId'
+
+Outputs:
+  LambdaFunctionArn:
+    Description: ARN of the Cost Calculator Lambda function.
+    Value: !GetAtt CostCalculatorFunction.Arn
+
+  MtdCostAlarmArn:
+    Description: ARN of the Month-to-Date Cost CloudWatch Alarm.
+    Value: !GetAtt MtdCostAlarm.Arn
+
+  EventBridgeRuleArn:
+    Description: ARN of the EventBridge schedule rule.
+    Value: !GetAtt ScheduleRule.Arn
+
+  IamRoleArn:
+    Description: ARN of the IAM role used by the Lambda function.
+    Value: !GetAtt CostCalculatorRole.Arn

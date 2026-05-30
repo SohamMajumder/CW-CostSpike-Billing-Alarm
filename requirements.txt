@@ -1,0 +1,6 @@
+# Test dependencies only.
+# The Lambda function uses boto3 from the AWS Lambda runtime (no bundled deps).
+pytest>=7.4.0
+hypothesis>=6.82.0
+moto>=4.2.0
+boto3>=1.28.0  # needed for running tests locally; NOT deployed with Lambda
